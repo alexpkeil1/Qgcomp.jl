@@ -422,7 +422,6 @@ function bsplineZeroBasis(x::Vector{<:Number}, knts::Vector{<:Number})
 end
 
 
-
 """
   bsplineBasis([0.0,0.3,3.0],0.1, 2.0)
 """
