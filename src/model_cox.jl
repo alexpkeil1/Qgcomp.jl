@@ -48,10 +48,10 @@ function QGcomp_cox(formula, data, expnms, q)
 end
 
 
-function filter_kwargs(banwords;kwargs...)
-    kwargs_dict = Dict([key=>value for (key, value) in kwargs if key ∉ banwords])
-    Base.Pairs(values(kwargs_dict), keys(kwargs_dict))
-  end
+function filter_kwargs(banwords; kwargs...)
+    # keyword arguments not in `banwords`, as a NamedTuple that can be splatted into another call
+    (; (k => v for (k, v) in kwargs if k ∉ banwords)...)
+end
   
 
 function fit_noboot!(m::QGcomp_cox; kwargs...)
@@ -109,8 +109,6 @@ function _fit_msm_cox(rng, msmformula, data, ulfit, contrasts, expnms, intvals, 
     msmdata.dpred .= 0.0
     msmdata.tpred .= maxt
 
-    newds = allds .* 0
-    eventtimes = [findfirst(allds[:, c] .== 1) for c = 1:size(allds, 2)]
     for (ii, tt) in enumerate(eventtimes)
         if !isnothing(tt)
             msmdata.dpred[ii] = 1.0
@@ -253,7 +251,7 @@ function Base.show(io::IO, m::QGcomp_cox)
         end
         println(io, m.qgcweights)
         show(io, "text/plain", coeftable(m))
-        println("")
+        println(io, "")
     else
         println(io, "Not fitted")
     end

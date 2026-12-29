@@ -177,7 +177,7 @@ end
 
     # test 3: does bootstrap point estimate equal the non-bootstrapped point estimate when the MSM is the same as the underlying model?
     mint_nole = qgcomp_cox_noboot(form_nole, survdata, expnms, 3)
-    mint_nole_boot = qgcomp_cox_boot( Xoshiro(1232), form_nole, survdata, expnms, 3, msmformula = @formula(Surv(out, d)~mixture+x2+z1+z2+z3), B = 1, mcsize = 20000, )
+    mint_nole_boot = qgcomp_cox_boot( Xoshiro(1232), form_nole, survdata, expnms, 3, msmformula = @formula(Surv(out, d)~mixture+x2+z1+z2+z3), B = 1, mcsize = 20000)
     @test isapprox(sort(coef(mint_nole)), sort(coef(mint_nole_boot)), atol = 0.05)
 
     # test 4: does underspecifying the intvals give expected results in MSM?
@@ -581,9 +581,10 @@ end
 @testset "count outcomes: log-linear MSM reproduces conditional psi" begin
     form = @formula(ycount ~ x1 + x2 + x3 + z1)
     nb = qgcomp_glm_noboot(form, DAT, XNM, 4, Poisson())
-    bt = qgcomp_glm_boot(Xoshiro(8), form, DAT, XNM, 4, Poisson(); B = 5)
+    # the MSM is fit to simulated counts: Monte Carlo SD of psi is about 0.003 with mcsize = 20_000
+    bt = qgcomp_glm_boot(Xoshiro(8), form, DAT, XNM, 4, Poisson(); B = 5, mcsize = 20_000)
     ee = qgcomp_glm_ee(form, DAT, XNM, 4, Poisson())
-    @test isapprox(coef(bt)[2], coef(nb)[2]; atol = 1e-4)
+    @test isapprox(coef(bt)[2], coef(nb)[2]; atol = 0.02)
     @test isapprox(coef(ee)[2], coef(nb)[2]; atol = 1e-4)
 end
 

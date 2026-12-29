@@ -93,16 +93,25 @@ z = rand(100, 3)
 
 xq, _ = Qgcomp.get_xq(x, 4)
 y = randn(100) + xq * [.1, .05, 0] + xq .* xq * [.1, 0, 0]
-df = DataFrame(hcat(y,x,z), [:y, :x1, :x2, :x3, :z1, :z2, :z3])
+
+ycount =  rand.(Poisson.(xq * [.1, .05, 0] + xq .* xq * [.1, 0, 0]))
+
+df = DataFrame(hcat(y,ycount,x,z), [:y,:ycount, :x1, :x2, :x3, :z1, :z2, :z3])
 knts = [0.5, 1.5, 2.5]
 formula = @formula(y~rcs(x1, knts)+x2+x3+z1+z2+z3+z3^2)
+formula2 = @formula(ycount~rcs(x1, knts)+x2+x3+z1+z2+z3+z3^2)
+formula = @formula(y~rcs(x1, knts)+x2+x3+z1+z2+z3+z3^2)
+formula2 = @formula(ycount~x1+x2+x3+z1+z2+z3+z3^2)
 expnms = ["x"*string(i) for i in 1:3]
 
 
 data = merge(df, (knts=knts,))
 getindex(data, Symbol.(expnms))
 m = Qgcomp.QGcomp_glm(formula, data, Symbol.(expnms), 4, Normal())
-m.id = Qgcomp.ID.(collect(1:size(data, 1)))
+m.id = Qgcomp.ID.(collect(1:size(df, 1)))
+
+m2 = Qgcomp.QGcomp_glm(formula2, data, Symbol.(expnms), 4, Normal())
+
 
 fit_noboot! = Qgcomp.fit_noboot!
 _fit_msm = Qgcomp._fit_msm
@@ -111,7 +120,9 @@ kwargs = Dict(:contrasts => Dict{Symbol,Any}(), :B => 200)
 
 contrasts::Dict{Symbol,<:Any}=Dict{Symbol,Any}()
 msmformula = @formula(y~1+mixture + mixture^2 + z1)
+msmformula2 = @formula(ycount~1+mixture + mixture^2 + z1)
 fit!(m, bootstrap=true, msmformula = @formula(y~1+mixture + mixture^2 + z1), mcsize=300, B=1000)
+fit!(m2, bootstrap=true, msmformula = msmformula2, mcsize=300, B=1000)
 m
 =#
 
@@ -182,7 +193,7 @@ function fit_boot!(rng, m::QGcomp_glm; kwargs...)
     uid = unique(m.id)
     mcsize = :mcsize ∈ keys(kwargs) ? kwargs[:mcsize] : length(uid)
     msm, ypred, ypredmean, ypredmsm, meanypredmsm =
-        _fit_msm(rng, msmformula, m.data, m.ulfit, msmfamily, msmlink, contrasts, m.expnms, m.intvals, m.id, mcsize)
+        _fit_msm(rng, msmformula, m.data, m.ulfit, msmfamily, msmlink, contrasts, m.expnms, m.intvals, m.id, mcsize; outcomefamily = m.family)
     m.msm = Qgcomp_MSM(msm, coef(msm), ypredmean, ypred, msm.mf.data.mixture, msmfamily, msmlink, contrasts, msmformula)
     m.msm.ypredmsm = ypredmsm
     m.msm.meanypredmsm = meanypredmsm
@@ -260,7 +271,7 @@ function doboot(
     ulfit = fit(GeneralizedLinearModel, formula, bootdf, family, link, contrasts=contrasts) # this form needed for proper use of predict function
 
     # msmfit
-    msm, _, ymeanpred, _, meanypredmsm = _fit_msm(rng, msmformula, bootdf, ulfit, msmfamily, msmlink, contrasts, expnms, intvals, bootid, mcsize)
+    msm, _, ymeanpred, _, meanypredmsm = _fit_msm(rng, msmformula, bootdf, ulfit, msmfamily, msmlink, contrasts, expnms, intvals, bootid, mcsize; outcomefamily = family)
     # output: parameter draws
     coef(msm), ymeanpred, meanypredmsm
 end
@@ -331,7 +342,25 @@ intvals = (1:m.q) .- 1
 msmfamily = Normal()
 msmlink = IdentityLink()
 =#
-function _fit_msm(rng, msmformula, data, ulfit, msmfamily, msmlink, contrasts, expnms, intvals, id, mcsize)
+"""
+Fit the MSM to the (predicted or simulated) outcomes in `msmdata.ypred`.
+
+GLM.jl refuses a response outside the support of the family. With a Bernoulli MSM
+the response is a predicted probability, not 0/1, so Binomial (same estimating
+equations, accepts values in [0, 1]) is used instead. A Poisson MSM needs integer
+outcomes, which `_fit_msm` supplies by simulation when the outcome model is Poisson.
+"""
+function _glm_msm(ff, msmdata, msmfamily, msmlink)
+    if msmfamily isa Bernoulli
+        return glm(ff, msmdata, Binomial(), msmlink)
+    elseif msmfamily isa Poisson && !all(isinteger, msmdata.ypred)
+        throw(ArgumentError("A Poisson MSM needs integer outcomes; these are simulated only when the outcome model family is Poisson. Choose another `msmfamily`."))
+    end
+    glm(ff, msmdata, msmfamily, msmlink)
+end
+
+
+function _fit_msm(rng, msmformula, data, ulfit, msmfamily, msmlink, contrasts, expnms, intvals, id, mcsize; outcomefamily = nothing)
     # modify msm formula to use original exposure
     ff = sublhs(msmformula, :ypred)
     # sampled observations to keep (sub or super-sampling sometimes used for large samples or noisy estimators)
@@ -340,13 +369,21 @@ function _fit_msm(rng, msmformula, data, ulfit, msmfamily, msmlink, contrasts, e
     # create intervention data for prediction + MSM fitting
     msmdata = gen_msmdata(data, msmidx, intvals, expnms) # expanded dataframe used for predictions from underlying model
     # predict from underlying model in dataset with modified exposures
-    msmdata.ypred = GLM.predict(ulfit, msmdata) # prediction from original fit with a dataframe works if the original fit was from a formula
+    pp = GLM.predict(ulfit, msmdata) # prediction from original fit with a dataframe works if the original fit was from a formula
+    if outcomefamily isa Poisson
+        # simulate counts from the predicted means so the MSM is fit to integer outcomes
+        # (Monte Carlo error in the MSM shrinks as `mcsize` grows)
+        msmdata.ypred = rand.(rng, Poisson.(pp))
+    else
+        msmdata.ypred = pp
+    end
     # Fit MSM using tacked on exposure
     msmdata.mixture = msmdata[:, expnms[1]]
-    msm = glm(ff, msmdata, msmfamily, msmlink)
+    msm = _glm_msm(ff, msmdata, msmfamily, msmlink)
     # predict from the MSM
     msmdata.ypredmsm = GLM.predict(msm)
-    msm, msmdata.ypred, [mean(msmdata.ypred[findall(msmdata.mixture .== iv)]) for iv in intvals], 
+    # predicted means from the outcome model (not the simulated draws) for summaries and plots
+    msm, pp, [mean(pp[findall(msmdata.mixture .== iv)]) for iv in intvals], 
     msmdata.ypredmsm, [mean(msmdata.ypredmsm[findall(msmdata.mixture .== iv)]) for iv in intvals]
 end
 

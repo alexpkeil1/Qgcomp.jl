@@ -238,7 +238,7 @@ function Base.show(io::IO, m::QGcomp_ee)
         println(io, m.qgcweights)
         println(io, "\nMSM (estimating equation based Std. Error)")
         show(io, "text/plain", coeftable(m))
-        println("")
+        println(io, "")
     else
         println(io, "Not fitted")
     end
