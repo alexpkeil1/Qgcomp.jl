@@ -27,7 +27,7 @@ function bounds(m, intvals = m.intvals, refval = intvals[1]; level = 0.95, types
     mnames = [:mixture, :linpred, :ll_simul, :ul_simul]
     ret = Dict(
         :pointwise => DataFrame(pointwise_bounds(m, intvals, refval; level = level), pwnames),
-        :model => DataFrame(modelwise_bounds_msm(m, intvals, refval; level = level), mnames),
+        :model => DataFrame(modelwise_bounds(m, intvals, refval; level = level), mnames),
     )
     ret
 end
@@ -46,9 +46,9 @@ end
 
 function modelwise_bounds(m, intvals = m.intvals, refval = intvals[1]; level = 0.95)
     if isnothing(m.msm)
-        ret = modelwise_bounds_nomsm(m, intvals, refval)
+        ret = modelwise_bounds_nomsm(m, intvals, refval; level = level)
     else
-        ret = modelwise_bounds_msm(m, intvals, refval)
+        ret = modelwise_bounds_msm(m, intvals, refval; level = level)
     end
     ret
 end
@@ -150,7 +150,7 @@ end
 function apply_mixture_msmfast_baseline(f, expnms, mfd::M, val) where {M<:DataFrame}
     kk = String.(names(mfd))
     for k in kk
-        if k ∈ expnms
+        if k ∈ String.(expnms)
             mfd[:, k] .= val
         else
             mfd[:, k] .= 0.0 # baseline values of all other variables
@@ -280,7 +280,7 @@ function modelwise_bounds_nomsm(m, intvals = m.intvals, refval = intvals[1]; lev
     #nresamples = size(boot_err,2)
     chi_samples = [col' * iV * col for col in eachcol(resample_err)]
     chichrit = quantile(Chisq(length(parms)), level)
-    chidx = findall(chi_samples .> chichrit)
+    chidx = findall(chi_samples .<= chichrit)
     c_set = parmdraws[chidx, :]
 
 
@@ -359,7 +359,7 @@ function modelwise_bounds_msm(m, intvals = m.intvals, refval = intvals[1]; level
     #nresamples = size(boot_err,2)
     chi_samples = [col' * iV * col for col in eachcol(resample_err)]
     chichrit = quantile(Chisq(length(ms.parms)), level)
-    chidx = findall(chi_samples .> chichrit)
+    chidx = findall(chi_samples .<= chichrit)
     c_set = parmdraws[chidx, :]
 
 

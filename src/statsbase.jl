@@ -148,7 +148,7 @@ function StatsBase.fit!(
 
     inits = zeros(pcond+pmsm)
 
-    if (m.family==Binomial()) && rr
+    if (m.family isa Union{Binomial,Bernoulli}) && rr
         inits[(pcond+1):(pcond+pmsm)] .= -1.0
     end
     res = nlsolve(

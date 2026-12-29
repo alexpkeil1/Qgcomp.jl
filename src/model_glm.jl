@@ -245,7 +245,7 @@ function doboot(
     idx = collect(1:length(id))
     #idmap = [idx[findall(values(id) .== vid)] for vid in values(uid)] #observations for each id
     # individual level ids
-    selectedids = sort(sample(rng, id, length(uid), replace=true))
+    selectedids = sort(sample(rng, uid, length(uid), replace = true))
 
     # rows of data/ids to pull
     bootidmap = [idx[findall(values(id) .== bid)] for bid in values(selectedids)]

@@ -373,3 +373,359 @@ end
 
 
 
+using Random, DataFrames, GLM, LSurvival, StatsBase, LinearAlgebra
+using Distributions: Chisq
+
+const XNM = [:x1, :x2, :x3]
+const XSTR = String.(XNM)
+
+se(m) = sqrt.(diag(vcov(m)))
+logistic(x) = 1 / (1 + exp(-x))
+
+# oracle: quantize the exposures outside of the fitting functions
+function quantized(dat, q = 4)
+    qd = copy(dat)
+    for x in XNM
+        qd[!, x] = Qgcomp.quantize(dat[!, x], q)[1]
+    end
+    qd
+end
+
+# oracle: sum of exposure coefficients and its delta-method standard error
+function psi_oracle(fitobj)
+    w = Float64.(in.(String.(coefnames(fitobj)), Ref(XSTR)))
+    dot(w, coef(fitobj)), sqrt(dot(w, vcov(fitobj) * w))
+end
+
+function simdata(rng, n)
+    dat = DataFrame(x1 = rand(rng, n), x2 = rand(rng, n), x3 = rand(rng, n),
+                    z1 = rand(rng, n), z2 = rand(rng, n))
+    qd = quantized(dat)
+    lp = 0.20 .* qd.x1 .+ 0.10 .* qd.x2 .- 0.05 .* qd.x3 .+ 0.3 .* dat.z1
+    dat.y = lp .+ randn(rng, n)
+    dat.ybin = Int.(rand(rng, n) .< logistic.(-1.5 .+ lp))
+    dat.ylow = Int.(rand(rng, n) .< exp.(-1.8 .+ 0.15 .* qd.x1 .+ 0.10 .* qd.x2 .+ 0.3 .* dat.z1 .- 0.3))
+    # Poisson counts by inversion
+    dat.ycount = [begin
+        mu = exp(-0.5 + l); u = rand(rng); k = 0; p = exp(-mu); c = p
+        while u > c
+            k += 1; p *= mu / k; c += p
+        end
+        k
+    end for l in lp]
+    t = randexp(rng, n) ./ exp.(lp .- 0.5)
+    cens = 2.0 .* rand(rng, n) .+ 0.2
+    dat.t = min.(t, cens)
+    dat.d = Int.(t .<= cens)
+    dat
+end
+
+const DAT = simdata(Xoshiro(20261229), 400)
+
+@testset "Qgcomp: R-style module tests" begin
+
+@testset "quantize" begin
+    xq, br = Qgcomp.quantize(DAT.x1, 4)
+    @test sort(unique(xq)) == 0:3
+    @test all(==(100), values(countmap(xq)))
+    @test length(br) == 5
+    @test br[1] == -floatmax() && br[end] == floatmax()
+    @test br[2:4] == quantile(DAT.x1, [0.25, 0.5, 0.75])
+    # re-using breaks reproduces the scores; out-of-range values go to end bins
+    @test Qgcomp.quantize(DAT.x1; breaks = br)[1] == xq
+    @test Qgcomp.quantize([-1e10, 1e10]; breaks = br)[1] == [0, 3]
+    # intervals are right-closed, as with R's cut()
+    @test Qgcomp.quantize([1.0, 2.0, 3.0]; breaks = [-Inf, 1.0, 2.0, Inf])[1] == [0, 1, 2]
+end
+
+@testset "input data are not modified" begin
+    before = copy(DAT)
+    qgcomp_glm_noboot(@formula(y ~ x1 + x2 + x3), DAT, XNM, 4, Normal())
+    qgcomp_glm_boot(Xoshiro(1), @formula(y ~ x1 + x2 + x3), DAT, XNM, 4, Normal(); B = 3)
+    qgcomp_glm_ee(@formula(y ~ x1 + x2 + x3), DAT, XNM, 4, Normal())
+    @test DAT == before
+end
+
+@testset "noboot equals GLM on quantized data: $lab" for (lab, resp, fam) in (
+        ("gaussian", :y, Normal()), ("binomial", :ybin, Binomial()), ("poisson", :ycount, Poisson()))
+    form = term(resp) ~ sum(term.((:x1, :x2, :x3, :z1, :z2)))
+    m = qgcomp_glm_noboot(form, DAT, XNM, 4, fam)
+    g = glm(form, quantized(DAT), fam)
+    psi, sepsi = psi_oracle(g)
+    @test coef(m.ulfit) ≈ coef(g)
+    @test coef(m)[1] ≈ coef(g)[1]
+    @test coef(m)[2] ≈ psi
+    @test se(m)[2] ≈ sepsi
+    @test coef(m)[3:4] ≈ coef(g)[5:6]
+    @test vcov(m) ≈ vcov(m)'
+    ct = coeftable(m)
+    @test ct.rownms == ["(Intercept)", "mixture", "z1", "z2"]
+end
+
+@testset "covariate listed before exposures" begin
+    form = @formula(y ~ z1 + z2 + x1 + x2 + x3)
+    m = qgcomp_glm_noboot(form, DAT, XNM, 4, Normal())
+    g = glm(form, quantized(DAT), Normal())
+    psi, sepsi = psi_oracle(g)
+    @test coef(m)[2] ≈ psi
+    @test se(m)[2] ≈ sepsi                   # SE must belong to the same term as coef
+    @test se(m)[3] ≈ stderror(g)[2]          # z1
+end
+
+@testset "covariate listed before exposures, Cox" begin
+    form = @formula(Surv(t, d) ~ z1 + x1 + x2 + x3)
+    m = qgcomp_cox_noboot(form, DAT, XNM, 4)
+    psi, sepsi = psi_oracle(coxph(form, quantized(DAT)))
+    @test coef(m)[1] ≈ psi
+    @test se(m)[1] ≈ sepsi
+end
+
+@testset "weights" begin
+    m = qgcomp_glm_noboot(@formula(y ~ x1 + x2 + x3 + z1), DAT, XNM, 4, Normal())
+    w = m.qgcweights
+    @test Qgcomp.isvalid(w)
+    for part in (w.pos, w.neg)
+        nrow(part) == 0 && continue
+        @test sum(part.weight) ≈ 1
+        @test all(0 .<= part.weight .<= 1)
+        @test sum(part.coef) ≈ part.ψ_partial[1]
+    end
+    @test sort(vcat(w.pos.exposure, w.neg.exposure)) == XSTR
+    @test sum(w.pos.coef) + sum(w.neg.coef) ≈ coef(m)[2]
+    @test all(w.pos.coef .>= 0) && all(w.neg.coef .< 0)
+    # weights are not defined for non-linear / non-additive exposure models
+    @test !Qgcomp.isvalid(qgcomp_glm_noboot(@formula(y ~ x1 + x1^2 + x2 + x3), DAT, XNM, 4, Normal()).qgcweights)
+    @test !Qgcomp.isvalid(qgcomp_glm_noboot(@formula(y ~ x1 * x2 + x3), DAT, XNM, 4, Normal()).qgcweights)
+end
+
+@testset "exposure names and ordering" begin
+    form = @formula(y ~ x1 + x2 + x3 + z1)
+    a = qgcomp_glm_noboot(form, DAT, XNM, 4, Normal())
+    b = qgcomp_glm_noboot(form, DAT, XSTR, 4, Normal())
+    c = qgcomp_glm_noboot(form, DAT, reverse(XNM), 4, Normal())
+    @test coef(a) == coef(b) == coef(c)
+    @test vcov(a) == vcov(b) == vcov(c)
+end
+
+@testset "q = nothing leaves exposures as supplied" begin
+    qd = quantized(DAT)
+    form = @formula(y ~ x1 + x2 + x3 + z1)
+    a = qgcomp_glm_noboot(form, qd, XNM, nothing, Normal())
+    b = qgcomp_glm_noboot(form, DAT, XNM, 4, Normal())
+    @test coef(a) ≈ coef(b)
+    @test vcov(a) ≈ vcov(b)
+end
+
+@testset "categorical covariate" begin
+    dat = copy(DAT)
+    dat.g = rand(Xoshiro(3), ["a", "b", "c"], nrow(dat))
+    form = @formula(y ~ x1 + x2 + x3 + g)
+    m = qgcomp_glm_noboot(form, dat, XNM, 4, Normal())
+    psi, sepsi = psi_oracle(glm(form, quantized(dat), Normal()))
+    @test coef(m)[2] ≈ psi
+    @test se(m)[2] ≈ sepsi
+    @test length(coef(m)) == 4
+    @test coeftable(m).rownms == ["(Intercept)", "mixture", "g: b", "g: c"]
+end
+
+@testset "parameter recovery in a large sample" begin
+    big = simdata(Xoshiro(99), 20_000)
+    m = qgcomp_glm_noboot(@formula(y ~ x1 + x2 + x3 + z1), big, XNM, 4, Normal())
+    @test isapprox(coef(m)[2], 0.25; atol = 0.03)
+end
+
+@testset "boot: seeds and standard errors" begin
+    form = @formula(y ~ x1 + x2 + x3 + z1)
+    a = qgcomp_glm_boot(Xoshiro(42), form, DAT, XNM, 4, Normal(); B = 25)
+    b = qgcomp_glm_boot(Xoshiro(42), form, DAT, XNM, 4, Normal(); B = 25)
+    c = qgcomp_glm_boot(Xoshiro(43), form, DAT, XNM, 4, Normal(); B = 25)
+    @test coef(a) == coef(b) && vcov(a) == vcov(b)
+    @test coef(a) ≈ coef(c)                    # point estimate is not random here
+    @test vcov(a) != vcov(c)
+    @test size(a.msm.bootparm_draws) == (25, 2)
+    big = qgcomp_glm_boot(Xoshiro(44), form, DAT, XNM, 4, Normal(); B = 500)
+    nb = qgcomp_glm_noboot(form, DAT, XNM, 4, Normal())
+    @test isapprox(se(big)[2], se(nb)[2]; rtol = 0.2)
+end
+
+@testset "boot: clustered resampling" begin
+    base = simdata(Xoshiro(5), 100)
+    dat = base[repeat(1:100, inner = 4), :]     # 4 identical rows per person
+    ids = Qgcomp.ID.(repeat(1:100, inner = 4))
+    form = @formula(y ~ x1 + x2 + x3 + z1)
+    naive = qgcomp_glm_boot(Xoshiro(6), form, dat, XNM, 4, Normal(); B = 200)
+    clus = qgcomp_glm_boot(Xoshiro(6), form, dat, XNM, 4, Normal(); B = 200, id = ids)
+    @test coef(clus) ≈ coef(naive)
+    @test se(clus)[2] > 1.5 * se(naive)[2]      # theory: about 2x
+end
+
+@testset "degree is shorthand for a polynomial msmformula" begin
+    form = @formula(y ~ x1 + x1^2 + x2 + x3 + z1)
+    msm = @formula(y ~ mixture + mixture^2)
+    a = qgcomp_glm_boot(Xoshiro(7), form, DAT, XNM, 4, Normal(); B = 5, degree = 2)
+    b = qgcomp_glm_boot(Xoshiro(7), form, DAT, XNM, 4, Normal(); B = 5, msmformula = msm)
+    @test coef(a) ≈ coef(b) && vcov(a) ≈ vcov(b)
+    c = qgcomp_glm_ee(form, DAT, XNM, 4, Normal(); degree = 2)
+    @test isapprox(coef(c), coef(b); atol = 1e-5)
+end
+
+@testset "estimating equations: linear model" begin
+    form = @formula(y ~ x1 + x2 + x3 + z1)
+    m = qgcomp_glm_ee(form, DAT, XNM, 4, Normal())
+    nb = qgcomp_glm_noboot(form, DAT, XNM, 4, Normal())
+    @test isapprox(coef(m), coef(nb)[1:2] .+ [coef(nb)[3] * mean(DAT.z1), 0.0]; atol = 1e-5)
+    @test isapprox(se(m)[2], se(nb)[2]; rtol = 0.2)   # sandwich vs model-based
+    @test issymmetric(round.(vcov(m), digits = 10))
+end
+
+@testset "count outcomes: log-linear MSM reproduces conditional psi" begin
+    form = @formula(ycount ~ x1 + x2 + x3 + z1)
+    nb = qgcomp_glm_noboot(form, DAT, XNM, 4, Poisson())
+    bt = qgcomp_glm_boot(Xoshiro(8), form, DAT, XNM, 4, Poisson(); B = 5)
+    ee = qgcomp_glm_ee(form, DAT, XNM, 4, Poisson())
+    @test isapprox(coef(bt)[2], coef(nb)[2]; atol = 1e-4)
+    @test isapprox(coef(ee)[2], coef(nb)[2]; atol = 1e-4)
+end
+
+@testset "binary outcomes: marginal OR and RR, boot vs ee" begin
+    form = @formula(ylow ~ x1 + x2 + x3 + z1)
+    for rr in (false, true)
+        bt = qgcomp_glm_boot(Xoshiro(9), form, DAT, XNM, 4, Binomial(); B = 5, rr = rr)
+        ee = qgcomp_glm_ee(form, DAT, XNM, 4, Binomial(); rr = rr)
+        @test isapprox(coef(bt), coef(ee); atol = 1e-3)
+        @test bt.msm.msmlink == (rr ? LogLink() : LogitLink())
+    end
+end
+
+@testset "Bernoulli() works with ee, as it does with noboot" begin
+    form = @formula(ybin ~ x1 + x2 + x3)
+    a = qgcomp_glm_ee(form, DAT, XNM, 4, Bernoulli())
+    b = qgcomp_glm_ee(form, DAT, XNM, 4, Binomial())
+    @test coef(a) ≈ coef(b)
+end
+
+@testset "all estimators store the same breaks" begin
+    form = @formula(y ~ x1 + x2 + x3)
+    nb = qgcomp_glm_noboot(form, DAT, XNM, 4, Normal())
+    bt = qgcomp_glm_boot(Xoshiro(10), form, DAT, XNM, 4, Normal(); B = 3)
+    ee = qgcomp_glm_ee(form, DAT, XNM, 4, Normal())
+    @test bt.breaks == nb.breaks
+    @test ee.breaks == nb.breaks
+end
+
+@testset "pointwise bounds, noboot (internal function)" begin
+    m = qgcomp_glm_noboot(@formula(y ~ x1 + x2 + x3 + z1), DAT, XNM, 4, Normal())
+    b = Qgcomp.pointwise_bounds(m, [0, 1, 2, 3], 1)   # mixture, linpred, diff, ll, ul, se
+    @test b[:, 1] == [0, 1, 2, 3]
+    @test b[:, 3] ≈ coef(m)[2] .* (b[:, 1] .- 1)
+    @test b[:, 6] ≈ se(m)[2] .* abs.(b[:, 1] .- 1)
+    @test b[:, 5] .- b[:, 3] ≈ 1.959964 .* b[:, 6] atol = 1e-5
+end
+
+@testset "bounds, boot and ee: $lab" for (lab, fitter) in (
+        ("boot", f -> qgcomp_glm_boot(Xoshiro(11), f, DAT, XNM, 4, Normal(); B = 100)),
+        ("ee", f -> qgcomp_glm_ee(f, DAT, XNM, 4, Normal())))
+    m = fitter(@formula(y ~ x1 + x2 + x3 + z1))
+    b = bounds(m)
+    pw = b[:pointwise]
+    @test pw.mixture == [0, 1, 2, 3]
+    @test pw.diff ≈ coef(m)[2] .* pw.mixture
+    @test pw.se_diff ≈ se(m)[2] .* pw.mixture
+    @test all(pw.ll_diff .<= pw.diff .<= pw.ul_diff)
+    @test all(b[:model].ll_simul .<= b[:model].linpred .<= b[:model].ul_simul)
+    @test occursin("Pointwise bounds", sprint(printbounds, b))
+end
+
+@testset "simultaneous band comes from draws inside the confidence set" begin
+    m = qgcomp_glm_ee(@formula(y ~ x1 + x2 + x3 + z1), DAT, XNM, 4, Normal())
+    b = bounds(m)[:model]
+    D = [ones(4) b.mixture]
+    limit = sqrt(quantile(Chisq(2), 0.95)) .* sqrt.(diag(D * vcov(m) * D'))
+    @test all(b.ul_simul .- b.linpred .<= 1.02 .* limit)
+    @test all(b.linpred .- b.ll_simul .<= 1.02 .* limit)
+end
+
+@testset "bounds() on a noboot fit" begin
+    m = qgcomp_glm_noboot(@formula(y ~ x1 + x2 + x3), DAT, XNM, 4, Normal())
+    @test nrow(bounds(m)[:pointwise]) == 4
+end
+
+@testset "noboot model-wise band varies with the mixture" begin
+    m = qgcomp_glm_noboot(@formula(y ~ x1 + x2 + x3), DAT, XNM, 4, Normal())
+    b = Qgcomp.modelwise_bounds(m, [0, 1, 2, 3], 0)   # mixture, linpred, ll, ul
+    @test b[4, 3] > b[1, 3]
+    @test all(b[:, 3] .<= b[:, 2] .<= b[:, 4])
+end
+
+@testset "bounds at non-integer mixture values" begin
+    m = qgcomp_glm_ee(@formula(y ~ x1 + x2 + x3), DAT, XNM, 4, Normal())
+    b = bounds(m, [0.0, 0.5, 1.0])
+    @test b[:pointwise].diff ≈ coef(m)[2] .* [0.0, 0.5, 1.0]
+end
+
+@testset "Cox: noboot equals coxph on quantized data" begin
+    form = @formula(Surv(t, d) ~ x1 + x2 + x3 + z1)
+    m = qgcomp_cox_noboot(form, DAT, XNM, 4)
+    g = coxph(form, quantized(DAT))
+    psi, sepsi = psi_oracle(g)
+    @test coef(m.ulfit) ≈ coef(g)
+    @test coef(m)[1] ≈ psi
+    @test se(m)[1] ≈ sepsi
+    @test coeftable(m).rownms == ["mixture", "z1"]
+    @test sum(m.qgcweights.pos.coef) + sum(m.qgcweights.neg.coef) ≈ psi
+end
+
+@testset "Cox: boot with default MSM is reproducible" begin
+    form = @formula(Surv(t, d) ~ x1 + x2 + x3 + z1)
+    a = qgcomp_cox_boot(Xoshiro(12), form, DAT, XNM, 4; B = 5, mcsize = 1000)
+    b = qgcomp_cox_boot(Xoshiro(12), form, DAT, XNM, 4; B = 5, mcsize = 1000)
+    @test coef(a) == coef(b) && vcov(a) == vcov(b)
+    @test length(coef(a)) == 1
+    @test size(a.msm.bootparm_draws) == (5, 1)
+end
+
+@testset "Cox boot accepts id" begin
+    ids = Qgcomp.ID.(collect(1:nrow(DAT)))
+    m = qgcomp_cox_boot(Xoshiro(13), @formula(Surv(t, d) ~ x1 + x2 + x3), DAT, XNM, 4;
+                        B = 2, mcsize = 500, id = ids)
+    @test Qgcomp.isfitted(m)
+end
+
+@testset "Cox: simulated risk matches observed risk" begin
+    # null exposure effect, uncommon outcome, administrative censoring at time 1
+    rng = Xoshiro(21)
+    n = 2000
+    dat = DataFrame(x1 = rand(rng, n), x2 = rand(rng, n), x3 = rand(rng, n))
+    tt = randexp(rng, n) ./ 0.1
+    dat.t = min.(tt, 1.0)
+    dat.d = Int.(tt .<= 1.0)
+    m = qgcomp_cox_boot(Xoshiro(22), @formula(Surv(t, d) ~ x1 + x2 + x3), dat, XNM, 4; B = 2)
+    @test all(abs.(m.msm.meanypred .- mean(dat.d)) .< 0.04)
+end
+
+@testset "Cox boot accepts breaks" begin
+    br = reduce(hcat, [Qgcomp.getbreaks(DAT[!, x], 4) for x in XNM])
+    m = qgcomp_cox_boot(Xoshiro(23), @formula(Surv(t, d) ~ x1 + x2 + x3), DAT, XNM, nothing;
+                        B = 2, mcsize = 500, breaks = br)
+    @test Qgcomp.isfitted(m)
+end
+
+@testset "ee accepts link" begin
+    form = @formula(ybin ~ x1 + x2 + x3)
+    a = qgcomp_glm_ee(form, DAT, XNM, 4, Binomial(); link = LogitLink())
+    b = qgcomp_glm_ee(form, DAT, XNM, 4, Binomial())
+    @test coef(a) ≈ coef(b)
+end
+
+@testset "unsupported keywords and printing" begin
+    form = @formula(y ~ x1 + x2 + x3)
+    @test_throws ArgumentError qgcomp_glm_noboot(form, DAT, XNM, 4, Normal(); nonsense = 1)
+    @test_throws ArgumentError qgcomp_glm_boot(form, DAT, XNM, 4, Normal(); nonsense = 1)
+    @test_throws ArgumentError qgcomp_glm_ee(form, DAT, XNM, 4, Normal(); nonsense = 1)
+    m = qgcomp_glm_noboot(form, DAT, XNM, 4, Normal())
+    out = sprint(show, m)
+    @test occursin("mixture", out)
+    @test occursin("Scaled effect size", out)
+end
+
+end

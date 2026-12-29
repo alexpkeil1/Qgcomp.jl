@@ -209,14 +209,10 @@ end
 
 
 function psicomb(coefs, coefnames_::Vector{S1}, expnms::Vector{S2}) where {S1<:String, S2<:String}
-    weightvec = zeros(length(coefnames_))
-    expidx = findall([vci ∈ expnms for vci in coefnames_])
-    weightvec[expidx] .= 1.0
-    nonpsi = deepcopy(coefs[findall(weightvec .== 0)])
-    # may need to have a better way to find intercept
-    psi = "(Intercept)" ∈ coefnames_ ? popfirst!(nonpsi) : float.([])
-    psi = vcat(psi, weightvec' * coefs, nonpsi)
-    psi
+    # psi goes after the intercept (first if there is none); must match `vccomb`
+    isexp = in.(coefnames_, Ref(expnms))
+    pos = "(Intercept)" in coefnames_ ? 2 : 1
+    insert!(coefs[.!isexp], pos, sum(coefs[isexp]))
 end
 
 function psicomb(coefs, coefnames_::Vector{S1}, expnms::Vector{S2}) where {S1<:Symbol, S2<:String}
@@ -314,29 +310,12 @@ One version of the function (string vector arguments) is very specifically tuned
     given the covariance matrix column labels and expnms. It assumes a univariate ψ parameter.
 """
 function vccomb(vc::Matrix{R0}, vcnames::Vector{S1}, expnms::Vector{S2}) where {R0<:Real, S1<:String, S2<:String}
-    weightvec = zeros(length(vcnames))
-    expidx = findall([vci ∈ expnms for vci in vcnames])
-    weightvec[expidx] .= 1.0
-    nonexpcols = findall(weightvec .== 0.0)
-    #nonexpstart = findfirst(weightvec .== 0.0)
-    expstart = findfirst(weightvec .> 0.0)
-    vcov_psi = zeros(length(nonexpcols) + 1, length(nonexpcols) + 1)
-    # diagonal term: mixture X mixture
-    vcov_psi[expstart, expstart] = vccomb(vc, weightvec) # psi
-    if length(nonexpcols)>0
-        expdestination = setdiff(1:(length(nonexpcols) .+ 1), expstart)
-        # diagonal terms: covariate X covariate
-        vcov_psi[expdestination, expdestination] = vc[nonexpcols, nonexpcols]
-        # off-diagonal terms: mixture X covariate
-        wv = zeros(length(vcnames)) # temporary weight vector for each non-exposure column
-        for (cov_index, cov_col) in enumerate(nonexpcols)
-            j = expdestination[cov_index]
-            wv .*= 0.0
-            wv[cov_col] = 1.0
-            vcov_psi[expstart, j] = vcov_psi[j, expstart] = vccomb(vc, weightvec, wv)
-        end
-    end
-    vcov_psi
+    # covariance of T*beta, with rows of T ordered as in `psicomb`
+    isexp = in.(vcnames, Ref(expnms))
+    pos = "(Intercept)" in vcnames ? 2 : 1
+    T = Matrix{Float64}(I, length(vcnames), length(vcnames))[findall(.!isexp), :]
+    T = vcat(T[1:pos-1, :], permutedims(Float64.(isexp)), T[pos:end, :])
+    T * vc * T'
 end
 
 function vccomb(vc::Matrix{R0}, vcnames::Vector{S1}, expnms::Vector{S2}) where {R0<:Real, S1<:Symbol, S2<:String}

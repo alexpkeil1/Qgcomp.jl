@@ -40,8 +40,8 @@ function QGcomp_ee(formula, data, expnms, q, family, link)
 end
 
 function QGcomp_ee(formula, data, expnms, q, family)
-    qdata, breaks, intvals = get_dfq(data, expnms, q)
-    QGcomp_ee(formula, qdata,  Symbol.(expnms), q, family, canonicallink(family))
+    # the 6-argument method does the quantization
+    QGcomp_ee(formula, data, expnms, q, family, canonicallink(family))
 end
 
 function Qgcomp_EEmsm(tuplefit)
@@ -143,12 +143,12 @@ function qgcomp_eeprep(theta, df, expnms, intvals, f, msmformula, p1, p2, family
     Xmsm = modelcols(ff2, Xintdf)[2]
     #Xmsmdf = ModelFrame(ff2, Xintdf, sch, QGcomp_model)
 
-    if (family ∈ [Normal(), Poisson(), Binomial()])
+    if (family isa Union{Normal,Poisson,Binomial,Bernoulli})
         Yp = GLM.linkinv.(link, Xint * theta[1:p1]) # ypred
     else
-        stop("Link/family unsupported")
+        throw(ArgumentError("Link/family unsupported"))
     end
-    if (family ∈ [Normal(), Poisson(), Binomial()])
+    if (family isa Union{Normal,Poisson,Binomial,Bernoulli})
         Ypmsm = GLM.linkinv.(msmlink, Xmsm * theta[(p1+1):(p1+p2)]) # ypred 
     end
     Y, Yp, X, Xint, Ypmsm, Xmsm, Xintdf
@@ -166,7 +166,7 @@ function qgcomp_eedf(theta, df, expnms, intvals, f, msmformula, p1, p2, family, 
     # TODO: look for edge cases here
     if (family == msmfamily) &&
        (link == msmlink) &&
-       (family ∈ [Normal(), Poisson(), Binomial()]) &&
+       (family isa Union{Normal,Poisson,Binomial,Bernoulli}) &&
        (link == canonicallink(family))
         # canonical link GLMs all have the same estimating equation
         Yp = GLM.linkinv.(link, Xint * theta[1:p1]) # ypred
@@ -174,7 +174,7 @@ function qgcomp_eedf(theta, df, expnms, intvals, f, msmformula, p1, p2, family, 
             glm_canonical_ee(Y, X, p1, theta[1:p1], link),
             glm_canonical_ee(Yp, Xmsm, p2, theta[(p1+1):(p1+p2)], msmlink),
         )
-    elseif (family == Binomial()) && (msmfamily == Binomial()) && (link == LogitLink()) && (msmlink == LogLink())
+    elseif (family isa Union{Binomial,Bernoulli}) && (msmfamily isa Union{Binomial,Bernoulli}) && (link == LogitLink()) && (msmlink == LogLink())
         Yp = expit.(Xint * theta[1:p1])
         vcat(
             #logitreg_ee(Y, X, p1, theta[1:p1]), 
@@ -193,7 +193,7 @@ function qgcomp_eedf(theta, df, expnms, intvals, f, msmformula, p1, p2, family, 
             vcat(logitreg_ee(Y, X, p1, theta[1:p1]), logitreg_ee(Yp, Xmsm, p2, theta[(p1+1):(p1+p2)]))
         =#
     else
-        stop("Link/family combination not currently supported by underlying qgcomp_eedf function")
+        throw(ArgumentError("Link/family combination not currently supported by underlying qgcomp_eedf function"))
     end
 end
 
@@ -263,15 +263,13 @@ qgcomp_glm_ee(@formula(y ~ z + x1 + x2), dat,["x1", "x2"], 4, Binomial())
 ```
 """
 function qgcomp_glm_ee(formula, data, expnms, q, family; kwargs...)
-    if (:breaks ∈ keys(kwargs)) && (:link ∉ keys(kwargs)) 
-        m = QGcomp_ee(formula, data, expnms, q, family, canonicallink(family), kwargs[:breaks])
-    elseif (:breaks ∈ keys(kwargs)) && (:link ∈ keys(kwargs)) 
-        m = QGcomp_ee(formula, data, expnms, q, family, kwargs[:link], kwargs[:break])
-    else #(:breaks ∈ keys(kwargs))
-        m = QGcomp_ee(formula, data, expnms, q, family)
-    end
-    #m = QGcomp_ee(formula, data, expnms, q, family)
-    fit!(m; kwargs...)
+    # `link` is used to build the model and is not passed on to `fit!`
+    link = get(kwargs, :link, canonicallink(family))
+    rest = (k => v for (k, v) in kwargs if k != :link)
+    m = haskey(kwargs, :breaks) ?
+        QGcomp_ee(formula, data, expnms, q, family, link, kwargs[:breaks]) :
+        QGcomp_ee(formula, data, expnms, q, family, link)
+    fit!(m; rest...)
     m
 end
 

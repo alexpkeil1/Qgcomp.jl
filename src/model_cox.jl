@@ -102,7 +102,9 @@ function _fit_msm_cox(rng, msmformula, data, ulfit, contrasts, expnms, intvals, 
     allFt = vcat(Ft, Ft[end:end, :])
     nuniquetimes = size(allFt, 1)
     ft = vcat(Ft[1:1, :], diff(allFt, dims = 1))
-    allds = vcat(rand.(rng, Bernoulli.(Ft)), zeros(Int, 1, size(Ft, 2)))
+    # one uniform draw per subject, inverted through the cumulative incidence
+    u = rand(rng, size(Ft, 2))
+    eventtimes = [findfirst(>=(u[c]), @view Ft[:, c]) for c in axes(Ft, 2)]
 
     msmdata.dpred .= 0.0
     msmdata.tpred .= maxt
@@ -127,7 +129,7 @@ end
 
 
 function fit_boot!(rng, m::QGcomp_cox; kwargs...)
-    if !issubset(keys(kwargs), (:B, :contrasts, :mcsize, :iters, :intvals, :msmformula, :degree, :id))
+    if !issubset(keys(kwargs), (:B, :contrasts, :mcsize, :iters, :intvals, :msmformula, :degree, :id, :breaks))
         throw(ArgumentError("Qgcomp error: unsupported keyword argument in: $(kwargs...)"))
     end
 
@@ -155,7 +157,7 @@ function fit_boot!(rng, m::QGcomp_cox; kwargs...)
     ################
     # underlying model
     ################
-    fit_noboot!(m)
+    fit_noboot!(m; contrasts = m.contrasts)
     msmcoxcheck(m.ulfit.R)
 
     m.fitted = false
@@ -174,7 +176,7 @@ function fit_boot!(rng, m::QGcomp_cox; kwargs...)
         msmformula = kwargs[:msmformula]
     end
     if (:id ∈ keys(kwargs))
-        m.id = kwargs.id
+        m.id = kwargs[:id]
     end
 
     # sub-sample or over-sample for msm (or just use sample if mcsize is not specified or equals the sample size)
@@ -223,7 +225,7 @@ function dobootcox(
     idx = collect(1:length(id))
     #idmap = [idx[findall(values(id) .== vid)] for vid in values(uid)] #observations for each id
     # individual level ids
-    selectedids = sort(sample(rng, id, length(uid), replace = true))
+    selectedids = sort(sample(rng, uid, length(uid), replace = true))
 
     # rows of data/ids to pull
     bootidmap = [idx[findall(values(id) .== bid)] for bid in values(selectedids)]
@@ -234,7 +236,7 @@ function dobootcox(
     bootdf = data[bootidx, :]
     #bootids = id[bootidx]
     # underlying fit
-    ulfit = fit(LSurvival.PHModel, formula, bootdf, contrasts=contrasts, id = LSurvival.ID.(values(ubootid))) # this form needed for proper use of predict function
+    ulfit = fit(LSurvival.PHModel, formula, bootdf, contrasts=contrasts, id = LSurvival.ID.(values(bootid))) # this form needed for proper use of predict function
 
     # msmfit
     msm, dpred, dpredmean = _fit_msm_cox(rng, msmformula, bootdf, ulfit, contrasts, expnms, intvals, bootid, mcsize)
